@@ -1,0 +1,7 @@
+python-telegram-bot[job-queue]>=21.6
+google-genai>=1.0.0
+groq>=0.15.0
+pypdf>=5.0.0
+pillow>=10.0.0
+pydantic>=2.8.0
+python-dotenv>=1.0.0

@@ -1,0 +1,83 @@
+name: UPSC Current Affairs Bot
+
+on:
+  schedule:
+    # Run 3 times a day (08:30, 14:30, 20:30 IST)
+    - cron: "0 3,9,15 * * *"
+    # Daily duplicate check at 18:00 UTC (23:30 IST)
+    - cron: "0 18 * * *"
+    # Weekly Tuesday quiz at 14:30 UTC (20:00 IST)
+    - cron: "30 14 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upsc-ca-bot
+  cancel-in-progress: false
+
+jobs:
+  process-ca:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout public runner code
+        uses: actions/checkout@v4
+        with:
+          path: runner
+
+      - name: Checkout private vault repository
+        uses: actions/checkout@v4
+        with:
+          repository: targeryandragon432-jpg/upsc-ca-obsidian
+          token: ${{ secrets.VAULT_REPO_TOKEN }}
+          path: vault_repo
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r runner/requirements.txt
+
+      - name: Run UPSC CA batch processor
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_MODELS: gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ALLOWED_USER_IDS: ${{ secrets.ALLOWED_USER_IDS }}
+          OBSIDIAN_VAULT_PATH: ./vault_repo/obsidian_vault
+          QUIZ_MODE: both
+          QUIZ_NUM_QUESTIONS: "15"
+        run: |
+          mkdir -p vault_repo/obsidian_vault
+          if [ -f vault_repo/bot_state.json ]; then
+            cp vault_repo/bot_state.json runner/bot_state.json
+          fi
+          if [ "${{ github.event.schedule }}" = "30 14 * * 2" ]; then
+            python runner/run_once.py --weekly-quiz
+          elif [ "${{ github.event.schedule }}" = "0 18 * * *" ]; then
+            python runner/run_once.py --dedup
+          else
+            python runner/run_once.py
+          fi
+          if [ -f runner/bot_state.json ]; then
+            cp runner/bot_state.json vault_repo/bot_state.json
+          fi
+
+      - name: Commit Obsidian notes and bot state to private repo
+        working-directory: vault_repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add obsidian_vault/ bot_state.json
+          git diff --cached --quiet || git commit -m "chore: update UPSC CA notes and bot state"
+          git pull --rebase origin main
+          git push origin main
