@@ -462,21 +462,39 @@ def find_missing_caption_topics(caption_topics: list[str], extracted_topics: lis
 
 
 def deduplicate_topics(topics: list[TopicNote]) -> list[TopicNote]:
-    """Merge near-duplicate TopicNote entries produced across batches or follow-up passes."""
+    """Merge almost-identical/most-similar TopicNote entries while retaining unique data and avoiding repetition."""
+    from obsidian_writer import _is_near_duplicate_line, _title_similarity_score
+
     merged: list[TopicNote] = []
     for topic in topics:
-        match = next((m for m in merged if m.title.lower() == topic.title.lower() or _titles_are_similar(m.title, topic.title)), None)
+        best_score = 0.0
+        match: TopicNote | None = None
+        for m in merged:
+            score = 1.0 if m.title.lower() == topic.title.lower() else _title_similarity_score(m.title, topic.title)
+            if score > best_score:
+                best_score = score
+                match = m
         if match is None:
             merged.append(topic)
             continue
+
         match.tags = list(dict.fromkeys(match.tags + topic.tags))
         match.vault_links = list(dict.fromkeys(match.vault_links + topic.vault_links))
         match.page_numbers = list(dict.fromkeys(match.page_numbers + topic.page_numbers))
         match.image_indices = list(dict.fromkeys(match.image_indices + topic.image_indices))
-        match.prelims_pointers = list(dict.fromkeys(match.prelims_pointers + topic.prelims_pointers))
-        match.detailed_analysis = list(dict.fromkeys(match.detailed_analysis + topic.detailed_analysis))
+        for pt in topic.prelims_pointers:
+            if not _is_near_duplicate_line(pt, match.prelims_pointers):
+                match.prelims_pointers.append(pt)
+        for pt in topic.detailed_analysis:
+            if not _is_near_duplicate_line(pt, match.detailed_analysis):
+                match.detailed_analysis.append(pt)
         if match.mains_question is None and topic.mains_question is not None:
             match.mains_question = topic.mains_question
+        elif match.mains_question is not None and topic.mains_question is not None:
+            if not _is_near_duplicate_line(topic.mains_question.question, [match.mains_question.question]):
+                for pt in topic.mains_question.body_points + topic.mains_question.way_forward:
+                    if not _is_near_duplicate_line(pt, match.detailed_analysis):
+                        match.detailed_analysis.append(pt)
     return merged
 
 

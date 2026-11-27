@@ -3,6 +3,7 @@
 import io
 import re
 from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -114,6 +115,44 @@ _GENERIC_OVERLAP_WORDS = {
 }
 
 
+def _normalize_text(text: str) -> str:
+    cleaned = re.sub(r"^\s*[-*•]\s*", "", text.strip())
+    cleaned = re.sub(r"\*\*|__|`|\[|\]", "", cleaned)
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", cleaned.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _content_tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", _normalize_text(text))
+    return {
+        (w[:-1] if len(w) > 4 and w.endswith("s") else w)
+        for w in words
+        if len(w) >= 2 and w not in _STOPWORDS
+    }
+
+
+def _is_near_duplicate_line(candidate: str, existing_lines: list[str]) -> bool:
+    """Return True if candidate is identical or near-identical in meaning/wording to any existing line."""
+    norm_c = _normalize_text(candidate)
+    if not norm_c:
+        return True
+    tok_c = _content_tokens(candidate)
+    for line in existing_lines:
+        norm_e = _normalize_text(line)
+        if not norm_e:
+            continue
+        if norm_c == norm_e or (len(norm_c) >= 18 and (norm_c in norm_e or norm_e in norm_c)):
+            return True
+        if len(norm_c) >= 20 and len(norm_e) >= 20 and SequenceMatcher(None, norm_c, norm_e).ratio() >= 0.82:
+            return True
+        tok_e = _content_tokens(line)
+        if tok_c and tok_e:
+            min_len = min(len(tok_c), len(tok_e))
+            if min_len >= 4 and (len(tok_c & tok_e) / min_len) >= 0.72:
+                return True
+    return False
+
+
 def _title_tokens(title: str) -> set[str]:
     words = re.findall(r"[a-z0-9]+", title.lower())
     tokens: set[str] = set()
@@ -124,43 +163,67 @@ def _title_tokens(title: str) -> set[str]:
     return tokens
 
 
-def _titles_are_similar(title_a: str, title_b: str) -> bool:
-    """Return True if two note titles refer to the same topic."""
+def _title_similarity_score(title_a: str, title_b: str) -> float:
+    """Return similarity score in [0.0, 1.0] if two titles refer to the same/almost-identical topic, else 0.0."""
+    na = _normalize_text(title_a)
+    nb = _normalize_text(title_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+
+    seq_ratio = SequenceMatcher(None, na, nb).ratio()
     ta = _title_tokens(title_a)
     tb = _title_tokens(title_b)
     if not ta or not tb:
-        return False
+        return seq_ratio if seq_ratio >= 0.82 else 0.0
+
     inter = ta & tb
     distinctive = inter - _GENERIC_OVERLAP_WORDS
     if len(inter) < 2:
-        return len(ta) == 1 and len(tb) == 1 and ta == tb
+        if len(ta) == 1 and len(tb) == 1 and ta == tb:
+            return 0.95
+        return seq_ratio if seq_ratio >= 0.82 else 0.0
+
     jaccard = len(inter) / len(ta | tb)
     subset_ratio = len(inter) / min(len(ta), len(tb))
-    return (
+    if (
         jaccard >= 0.40
         or len(inter) >= 3
         or len(distinctive) >= 2
         or (len(inter) >= 2 and subset_ratio >= 0.65)
-    )
+        or seq_ratio >= 0.78
+    ):
+        return max(jaccard, 0.5 * subset_ratio + 0.3 * jaccard + 0.2 * seq_ratio, seq_ratio)
+    return 0.0
+
+
+def _titles_are_similar(title_a: str, title_b: str) -> bool:
+    """Return True if two note titles refer to the same topic."""
+    return _title_similarity_score(title_a, title_b) > 0.0
 
 
 def _find_existing_note(vault: Path, safe_name: str) -> Path | None:
-    """Check if `<safe_name>.md` or a near-duplicate topic note already exists in 1 CURRENT AFFAIRS."""
+    """Find `<safe_name>.md` or the most similar near-duplicate topic note in 1 CURRENT AFFAIRS."""
     ca_dir = vault / CA_FOLDER_NAME
     # 1. Exact filename match
     for folder in GS_ORDER:
         candidate = ca_dir / folder / f"{safe_name}.md"
         if candidate.exists():
             return candidate
-    # 2. Fuzzy title-token match to prevent near-duplicate notes
+    # 2. Best-scoring fuzzy title match to merge into the most similar topic
+    best_score = 0.0
+    best_file: Path | None = None
     for folder in GS_ORDER:
         sub_dir = ca_dir / folder
         if not sub_dir.exists():
             continue
         for md_file in sub_dir.glob("*.md"):
-            if _titles_are_similar(safe_name, md_file.stem):
-                return md_file
-    return None
+            score = _title_similarity_score(safe_name, md_file.stem)
+            if score > best_score:
+                best_score = score
+                best_file = md_file
+    return best_file
 
 
 def _merge_into_existing_note(
@@ -169,8 +232,9 @@ def _merge_into_existing_note(
     note_date: date,
     image_files: list[str],
 ) -> None:
-    """Merge new visuals, prelims pointers, analysis, and mains question into an existing note without duplicating."""
+    """Merge new visuals, prelims pointers, analysis, and mains question into an existing note without repeating data."""
     existing = note_path.read_text(encoding="utf-8", errors="ignore")
+    existing_lines = [ln.strip() for ln in existing.splitlines() if ln.strip()]
     additions: list[str] = []
 
     new_imgs = [img for img in image_files if f"![[{img}]]" not in existing]
@@ -179,28 +243,36 @@ def _merge_into_existing_note(
         for img in new_imgs:
             additions.append(f"![[{img}]]")
 
-    new_prelims = [pt for pt in topic.prelims_pointers if pt not in existing]
+    new_prelims: list[str] = []
+    for pt in topic.prelims_pointers:
+        if not _is_near_duplicate_line(pt, existing_lines + new_prelims):
+            new_prelims.append(pt)
     if new_prelims:
         additions.append(f"\n## Additional Prelims Pointers ({note_date.isoformat()})")
         for pt in new_prelims:
             additions.append(f"- {pt}")
 
-    new_analysis = [pt for pt in topic.detailed_analysis if pt not in existing]
+    new_analysis: list[str] = []
+    for pt in topic.detailed_analysis:
+        if not _is_near_duplicate_line(pt, existing_lines + new_analysis):
+            new_analysis.append(pt)
     if new_analysis:
         additions.append(f"\n## Additional Analysis ({note_date.isoformat()})")
         for pt in new_analysis:
             additions.append(f"- {pt}")
 
-    if topic.mains_question and topic.mains_question.question not in existing:
+    if topic.mains_question and not _is_near_duplicate_line(topic.mains_question.question, existing_lines):
         mq = topic.mains_question
         additions.append(f"\n## Mains Practice Question ({note_date.isoformat()})")
         additions.append(f"**Q.** {mq.question}")
-        if mq.intro:
+        if mq.intro and not _is_near_duplicate_line(mq.intro, existing_lines):
             additions.append(f"- **Introduction:** {mq.intro}")
         for bp in mq.body_points:
-            additions.append(f"  - {bp}")
+            if not _is_near_duplicate_line(bp, existing_lines):
+                additions.append(f"  - {bp}")
         for wf in mq.way_forward:
-            additions.append(f"  - {wf}")
+            if not _is_near_duplicate_line(wf, existing_lines):
+                additions.append(f"  - {wf}")
 
     if additions:
         note_path.write_text(existing.rstrip() + "\n" + "\n".join(additions) + "\n", encoding="utf-8")
@@ -553,8 +625,9 @@ def save_weekly_quiz(
 
 def deduplicate_vault_notes(vault_path: Path | None = None) -> list[tuple[str, str]]:
     """
-    Scan all notes in 1 CURRENT AFFAIRS/GS1..GS4, Prelims for near-duplicates,
-    merge unique content into the first note, update index wikilinks, and remove the duplicate.
+    Scan all notes in 1 CURRENT AFFAIRS/GS1..GS4, Prelims for most-similar near-duplicates,
+    merge unique content into the richer note while avoiding repetition of same data,
+    update index wikilinks (including Daily Index & Monthly Index), and remove the duplicate.
     Returns list of (kept_filename, removed_filename).
     """
     vault = vault_path or OBSIDIAN_VAULT_PATH
@@ -570,42 +643,75 @@ def deduplicate_vault_notes(vault_path: Path | None = None) -> list[tuple[str, s
 
     merged_pairs: list[tuple[str, str]] = []
     removed: set[Path] = set()
-    index_files = list(ca_dir.glob("*.md")) + list((ca_dir / "Daily Index").glob("*.md"))
+    index_files = (
+        list(ca_dir.glob("*.md"))
+        + list((ca_dir / "Daily Index").glob("*.md"))
+        + list((ca_dir / "Monthly Index").glob("*.md"))
+    )
 
-    for i, f1 in enumerate(notes):
-        if f1 in removed:
-            continue
-        for f2 in notes[i + 1 :]:
-            if f2 in removed:
+    while True:
+        best_score = 0.0
+        best_pair: tuple[Path, Path] | None = None
+        active = [n for n in notes if n not in removed]
+        for i, f1 in enumerate(active):
+            for f2 in active[i + 1 :]:
+                score = _title_similarity_score(f1.stem, f2.stem)
+                if score > best_score:
+                    best_score = score
+                    best_pair = (f1, f2)
+        if best_pair is None:
+            break
+
+        f1, f2 = best_pair
+        t1 = f1.read_text(encoding="utf-8", errors="ignore")
+        t2 = f2.read_text(encoding="utf-8", errors="ignore")
+        # Keep the richer/longer note as target so minimal notes merge into fuller ones
+        if len(t2) > len(t1):
+            kept, rem, t_kept, t_rem = f2, f1, t2, t1
+        else:
+            kept, rem, t_kept, t_rem = f1, f2, t1, t2
+
+        body_rem = t_rem.split("---", 2)[-1].strip() if t_rem.startswith("---") else t_rem.strip()
+        kept_lines = [ln.strip() for ln in t_kept.splitlines() if ln.strip()]
+
+        add_lines: list[str] = []
+        pending_header: str | None = None
+        for ln in body_rem.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("# ") or s.startswith("> **"):
                 continue
-            if _titles_are_similar(f1.stem, f2.stem):
-                t1 = f1.read_text(encoding="utf-8", errors="ignore")
-                t2 = f2.read_text(encoding="utf-8", errors="ignore")
-                body2 = t2.split("---", 2)[-1].strip() if t2.startswith("---") else t2.strip()
-                add_lines = [
-                    ln
-                    for ln in body2.splitlines()
-                    if ln.strip()
-                    and not ln.startswith("# ")
-                    and not ln.startswith("> **")
-                    and ln.strip() not in t1
-                ]
-                if add_lines:
-                    f1.write_text(
-                        t1.rstrip() + f"\n\n## Merged from {f2.stem}\n" + "\n".join(add_lines) + "\n",
-                        encoding="utf-8",
-                    )
-                for idx_file in index_files:
-                    if not idx_file.exists():
-                        continue
-                    txt = idx_file.read_text(encoding="utf-8", errors="ignore")
-                    if f"[[{f2.stem}]]" in txt:
-                        idx_file.write_text(
-                            txt.replace(f"[[{f2.stem}]]", f"[[{f1.stem}]]"),
-                            encoding="utf-8",
-                        )
-                f2.unlink()
-                removed.add(f2)
-                merged_pairs.append((f1.name, f2.name))
+            if s.startswith("## "):
+                pending_header = s
+                continue
+            if s.startswith("![["):
+                if s not in t_kept and s not in add_lines:
+                    if pending_header:
+                        add_lines.append(pending_header)
+                        pending_header = None
+                    add_lines.append(ln)
+                continue
+            if not _is_near_duplicate_line(s, kept_lines + add_lines):
+                if pending_header:
+                    add_lines.append(pending_header)
+                    pending_header = None
+                add_lines.append(ln)
+
+        if add_lines:
+            kept.write_text(
+                t_kept.rstrip() + f"\n\n## Merged from {rem.stem}\n" + "\n".join(add_lines) + "\n",
+                encoding="utf-8",
+            )
+        for idx_file in index_files:
+            if not idx_file.exists():
+                continue
+            txt = idx_file.read_text(encoding="utf-8", errors="ignore")
+            if f"[[{rem.stem}]]" in txt:
+                idx_file.write_text(
+                    txt.replace(f"[[{rem.stem}]]", f"[[{kept.stem}]]"),
+                    encoding="utf-8",
+                )
+        rem.unlink()
+        removed.add(rem)
+        merged_pairs.append((kept.name, rem.name))
 
     return merged_pairs

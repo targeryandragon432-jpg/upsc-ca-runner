@@ -292,8 +292,72 @@ def test_obsidian_writer_and_quiz_export() -> None:
         assert "New pointer on CRR" in merged_text
 
 
+def test_smart_dedup_and_most_similar_merge() -> None:
+    from ai_processor import deduplicate_topics
+    from obsidian_writer import deduplicate_vault_notes
+
+    # 1. In-batch deduplication picks most similar topic and drops reworded duplicates
+    t1 = TopicNote(
+        title="RBI Monetary Policy Framework",
+        gs_paper="GS3",
+        syllabus_topic="Indian Economy & Monetary Policy",
+        prelims_pointers=["MPC has 6 members headed by the RBI Governor."],
+        detailed_analysis=["Inflation targeting band is 4% +/- 2% under the RBI Act."],
+    )
+    t2 = TopicNote(
+        title="Monetary Policy Framework of RBI",
+        gs_paper="GS3",
+        syllabus_topic="Indian Economy & Monetary Policy",
+        prelims_pointers=[
+            "MPC has 6 members headed by RBI Governor",  # near-duplicate -> skipped
+            "Flexible Inflation Targeting adopted in 2016",  # unique -> retained
+        ],
+        detailed_analysis=["Repo rate decisions require a majority vote."],
+    )
+    deduped = deduplicate_topics([t1, t2])
+    assert len(deduped) == 1
+    assert len(deduped[0].prelims_pointers) == 2
+    assert "Flexible Inflation Targeting adopted in 2016" in deduped[0].prelims_pointers
+    assert "Repo rate decisions require a majority vote." in deduped[0].detailed_analysis
+
+    # 2. Vault deduplication merges most-similar notes, retains unique data, avoids repetition, updates Monthly Index
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp)
+        gs3_dir = vault / CA_FOLDER_NAME / "GS3"
+        monthly_dir = vault / CA_FOLDER_NAME / "Monthly Index"
+        gs3_dir.mkdir(parents=True)
+        monthly_dir.mkdir(parents=True)
+
+        note_rich = gs3_dir / "BepiColombo Enters Mercury Orbit.md"
+        note_short = gs3_dir / "BepiColombo Two Orbiters Mercury.md"
+        note_rich.write_text(
+            "---\ndate: 2026-11-26\n---\n\n# BepiColombo Enters Mercury Orbit\n\n"
+            "## Prelims Pointers\n- Joint ESA and JAXA mission launched in 2018 to study Mercury.\n"
+            "## Detailed Analysis\n- Uses solar-electric propulsion and nine planetary flybys before Mercury orbit insertion.\n",
+            encoding="utf-8",
+        )
+        note_short.write_text(
+            "---\ndate: 2026-11-26\n---\n\n# BepiColombo Two Orbiters Mercury\n\n"
+            "## Prelims Pointers\n- Joint ESA-JAXA mission launched in 2018 to study Mercury\n"
+            "- Carries two orbiters: MPO and Mio (MMO).\n",
+            encoding="utf-8",
+        )
+        m_idx = monthly_dir / "November 2026.md"
+        m_idx.write_text("- [[BepiColombo Two Orbiters Mercury]]\n", encoding="utf-8")
+
+        merged = deduplicate_vault_notes(vault_path=vault)
+        assert merged == [("BepiColombo Enters Mercury Orbit.md", "BepiColombo Two Orbiters Mercury.md")]
+        assert note_rich.exists() and not note_short.exists()
+        rich_text = note_rich.read_text(encoding="utf-8")
+        assert "Carries two orbiters: MPO and Mio (MMO)." in rich_text
+        # Repeated bullet should not be duplicated
+        assert rich_text.count("2018") == 1
+        assert "[[BepiColombo Enters Mercury Orbit]]" in m_idx.read_text(encoding="utf-8")
+
+
 if __name__ == "__main__":
     test_syllabus_normalization()
     test_hybrid_pdf_splitting_and_cleanup()
     test_obsidian_writer_and_quiz_export()
+    test_smart_dedup_and_most_similar_merge()
     print("All UPSC CA bot tests passed!")
