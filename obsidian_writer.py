@@ -2,6 +2,7 @@
 
 import io
 import re
+from collections import Counter
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -109,9 +110,23 @@ _STOPWORDS = {
 }
 _GENERIC_OVERLAP_WORDS = {
     "supreme", "court", "tamil", "nadu", "judicial", "scrutiny", "state",
-    "government", "minister", "policy", "report", "act", "scheme", "national",
-    "program", "programme", "reform", "reforms", "update", "issue", "issues",
-    "regional", "cultural", "heritage", "global", "security",
+    "government", "minister", "ministry", "policy", "report", "act", "scheme",
+    "national", "international", "program", "programme", "reform", "reforms",
+    "update", "issue", "issues", "regional", "cultural", "heritage", "global",
+    "security", "exchange", "day", "power", "market", "markets", "institutional",
+    "institution", "geopolitics", "structure", "preventive", "solar", "finances",
+    "finance", "financial", "bilateral", "propos", "proposal", "proposed", "data",
+    "health", "climate", "review", "india", "indian", "strategy", "strategic",
+    "growth", "trade", "governance", "framework", "initiative", "constitutional",
+    "parliament", "parliamentary", "economic", "economy", "energy", "digital",
+    "technology", "education", "environment", "biodiversity", "development",
+    "infrastructure", "management", "agriculture", "manufacturing", "cooperation",
+    "commission", "committee", "sustainable", "indigenous", "artificial",
+    "intelligence", "cybersecurity", "population", "electoral", "monetary",
+    "pollution", "conservation", "transition", "resilience", "amendment",
+    "challenge", "challenges", "protection", "regulation", "regulatory",
+    "accountability", "transparency", "assessment", "participation",
+    "representation", "container", "urban", "rural", "women", "woman",
 }
 
 
@@ -153,14 +168,26 @@ def _is_near_duplicate_line(candidate: str, existing_lines: list[str]) -> bool:
     return False
 
 
+def _stem_token(w: str) -> str:
+    for suf in ("ation", "ition", "ization", "isation", "ing", "ment", "ness", "tion", "sion", "al", "ed", "ly", "es", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[: -len(suf)]
+    return w
+
+
 def _title_tokens(title: str) -> set[str]:
     words = re.findall(r"[a-z0-9]+", title.lower())
-    tokens: set[str] = set()
-    for w in words:
-        if len(w) < 2 or w in _STOPWORDS:
-            continue
-        tokens.add(w[:-1] if len(w) > 4 and w.endswith("s") else w)
-    return tokens
+    return {_stem_token(w) for w in words if len(w) >= 2 and w not in _STOPWORDS}
+
+
+def _body_tokens(text: str) -> set[str]:
+    body = text.split("---", 2)[-1] if text.startswith("---") else text
+    words = re.findall(r"[a-z0-9]+", body.lower())
+    return {
+        _stem_token(w)
+        for w in words
+        if len(w) >= 4 and w not in _STOPWORDS and _stem_token(w) not in _GENERIC_OVERLAP_WORDS
+    }
 
 
 def _title_similarity_score(title_a: str, title_b: str) -> float:
@@ -189,9 +216,9 @@ def _title_similarity_score(title_a: str, title_b: str) -> float:
     subset_ratio = len(inter) / min(len(ta), len(tb))
     if (
         jaccard >= 0.40
-        or len(inter) >= 3
-        or len(distinctive) >= 2
-        or (len(inter) >= 2 and subset_ratio >= 0.65)
+        or len(distinctive) >= 3
+        or (len(distinctive) >= 2 and jaccard >= 0.32)
+        or (len(inter) >= 2 and subset_ratio >= 0.65 and len(distinctive) >= 1)
         or seq_ratio >= 0.78
     ):
         return max(jaccard, 0.5 * subset_ratio + 0.3 * jaccard + 0.2 * seq_ratio, seq_ratio)
@@ -649,6 +676,10 @@ def deduplicate_vault_notes(vault_path: Path | None = None) -> list[tuple[str, s
         + list((ca_dir / "Monthly Index").glob("*.md"))
     )
 
+    title_toks = {n: _title_tokens(n.stem) for n in notes}
+    df = Counter(t for n in notes for t in title_toks[n])
+    body_toks = {n: _body_tokens(n.read_text(encoding="utf-8", errors="ignore")) for n in notes}
+
     while True:
         best_score = 0.0
         best_pair: tuple[Path, Path] | None = None
@@ -656,6 +687,14 @@ def deduplicate_vault_notes(vault_path: Path | None = None) -> list[tuple[str, s
         for i, f1 in enumerate(active):
             for f2 in active[i + 1 :]:
                 score = _title_similarity_score(f1.stem, f2.stem)
+                if score == 0.0:
+                    distinctive = (title_toks[f1] & title_toks[f2]) - _GENERIC_OVERLAP_WORDS
+                    rare = [t for t in distinctive if len(t) >= 5 and df[t] <= 4]
+                    if rare:
+                        b_jac = len(body_toks[f1] & body_toks[f2]) / max(1, len(body_toks[f1] | body_toks[f2]))
+                        thresh = 0.20 if any(len(t) >= 8 for t in rare) else 0.25
+                        if b_jac >= thresh:
+                            score = 0.50 + b_jac
                 if score > best_score:
                     best_score = score
                     best_pair = (f1, f2)

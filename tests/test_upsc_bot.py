@@ -354,6 +354,49 @@ def test_smart_dedup_and_most_similar_merge() -> None:
         assert rich_text.count("2018") == 1
         assert "[[BepiColombo Enters Mercury Orbit]]" in m_idx.read_text(encoding="utf-8")
 
+    # 3. Stemming ('Reviving' vs 'Revival') and rare-token + body-verified merging ('Thirupparankundram')
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp)
+        gs2_dir = vault / CA_FOLDER_NAME / "GS2"
+        gs2_dir.mkdir(parents=True)
+
+        saarc_1 = gs2_dir / "Reviving South Asian Regionalism and SAARC.md"
+        saarc_2 = gs2_dir / "SAARC Case for Revival.md"
+        saarc_1.write_text(
+            "# Reviving South Asian Regionalism and SAARC\n\n"
+            "- SAARC summit has remained stalled since 2014 amid India-Pakistan tensions.\n"
+            "- South Asia remains one of the least economically integrated regions.\n",
+            encoding="utf-8",
+        )
+        saarc_2.write_text(
+            "# SAARC Case for Revival\n\n- Sub-regional BBIN connectivity can complement SAARC revival.\n",
+            encoding="utf-8",
+        )
+
+        thiru_1 = gs2_dir / "Thirupparankundram Hill Dispute and Judicial Orders.md"
+        thiru_2 = gs2_dir / "Thirupparankundram Article 144.md"
+        thiru_1.write_text(
+            "# Thirupparankundram Hill Dispute and Judicial Orders\n\n"
+            "- Madras High Court Madurai Bench heard the Karthigai Deepam lamp petition at Subramaniya Swamy temple.\n"
+            "- Court examined law-and-order balance and customary worship rights.\n"
+            "- State authorities filed a compliance report on perimeter security.\n",
+            encoding="utf-8",
+        )
+        thiru_2.write_text(
+            "# Thirupparankundram Article 144\n\n"
+            "- District collector imposed Section 144 prohibitory orders around the hilltop for 15 days.\n"
+            "- Madras High Court Madurai Bench heard the Karthigai Deepam lamp petition at Subramaniya Swamy temple.\n",
+            encoding="utf-8",
+        )
+
+        merged = deduplicate_vault_notes(vault_path=vault)
+        kept_names = {k for k, _ in merged}
+        assert len(merged) == 2
+        assert "Reviving South Asian Regionalism and SAARC.md" in kept_names
+        assert "Thirupparankundram Hill Dispute and Judicial Orders.md" in kept_names
+        assert "BBIN connectivity" in saarc_1.read_text(encoding="utf-8")
+        assert "Section 144 prohibitory orders" in thiru_1.read_text(encoding="utf-8")
+
 
 if __name__ == "__main__":
     test_syllabus_normalization()
